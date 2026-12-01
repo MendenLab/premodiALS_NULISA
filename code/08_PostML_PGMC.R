@@ -376,17 +376,19 @@ n_models <- ncol(selection_matrix)
 freq_models <- rowSums(selection_matrix)       # in how many of the models each PGMC was selected
 
 make_pgmc_summary_heatmap <- function(fluids, output_path, width = 17, height = 10, show_freq = FALSE,
-                                      continuous = FALSE) {
+                                      continuous = FALSE, selection = selection_matrix, scores = score_matrix,
+                                      cont_col = continuous_col, cont_at = legend_at, title_extra = "") {
   
-  cols_keep <- colnames(selection_matrix)[column_split_fluid %in% fluids]
-  mat <- selection_matrix[, cols_keep, drop = FALSE]
+  freq_models <- rowSums(selection)
+  cols_keep <- colnames(selection)[column_split_fluid %in% fluids]
+  mat <- selection[, cols_keep, drop = FALSE]
   multi <- length(fluids) > 1
   
   # no clustering: PGMC selected most often first
   ord <- order(-rowSums(mat), -freq_models[rownames(mat)], pub_id(rownames(mat))) 
   if (continuous) {
-    sc <- score_matrix[, cols_keep, drop = FALSE]
-    ord <- order(-rowMeans(sc, na.rm = TRUE), pub_id(rownames(sc)))
+    sc <- scores[, cols_keep, drop = FALSE]
+    #ord <- order(-rowMeans(sc, na.rm = TRUE), pub_id(rownames(sc)))
     mat <- sc
   }
   mat <- mat[ord, , drop = FALSE]
@@ -397,7 +399,7 @@ make_pgmc_summary_heatmap <- function(fluids, output_path, width = 17, height = 
   ht_main <- Heatmap(
     mat,
     name = if (continuous) "Estimated proximity\nto phenoconversion" else "Estimated proximity\nto phenoconversion\n(score > 0)",
-    col = if (continuous) continuous_col else binary_col,
+    col = if (continuous) cont_col else binary_col,
     na_col = "white",
     rect_gp = if (continuous) gpar(col = "white", lwd = 0.5) else gpar(col = NA),
     column_split = if (multi) droplevels(column_split_fluid[column_split_fluid %in% fluids]) else NULL,
@@ -406,11 +408,11 @@ make_pgmc_summary_heatmap <- function(fluids, output_path, width = 17, height = 
     cluster_columns = FALSE,
     show_row_names = TRUE,
     row_names_side = "left",
-    row_labels = pub_id(ids),   # publication IDs (display only)
+    row_labels = pub_id(ids),   
     row_names_gp = gpar(fontsize = 7),
     column_names_gp = gpar(fontsize = 8),
     column_names_rot = 45,
-    column_title = if (multi) as.character(fluids) else paste0("PGMC estimated proximity to phenoconversion in ", fluids),
+    column_title = if (multi) paste0(as.character(fluids), title_extra) else paste0("PGMC estimated proximity to phenoconversion in ", fluids, title_extra),
     column_title_gp = gpar(fontsize = 12, fontface = "bold"),
     # extra column: in how many of the models the PGMC was selected
     right_annotation = if (show_freq) rowAnnotation(
@@ -424,8 +426,8 @@ make_pgmc_summary_heatmap <- function(fluids, output_path, width = 17, height = 
     ) else NULL,
     heatmap_legend_param = if (continuous) list(
       title = "Estimated proximity\nto phenoconversion",
-      at = legend_at,
-      labels = sprintf("%.1f", legend_at)      # the score values on the colour bar
+      at = cont_at,
+      labels = sprintf("%.1f", cont_at)
     ) else list(
       title = "Estimated proximity\nto phenoconversion\n(score > 0)",
       at = c("0", "1"),
@@ -505,3 +507,77 @@ ht_plasma_cont <- make_pgmc_summary_heatmap("PLASMA", "plots/venn/PGMC_summary_h
                                             width = 10, continuous = TRUE)
 ht_csf_cont    <- make_pgmc_summary_heatmap("CSF",    "plots/venn/PGMC_summary_heatmap_CSF_continuous.pdf",
                                             width = 10, continuous = TRUE)
+
+
+## ================================================================================
+## Same heatmaps with the models refitted on the proteins only (no age and sex)
+# proteins with a nonzero weight in each model, ALS vs CTR refitted without covariates
+# (ridge, as in the proteins-only ROC), PGMC scored with it
+score_nocov <- function(model_result) {
+  prots <- get_selected_proteins(model_result, normalize_panel_suffix = FALSE)
+  res <- model_result$results %>%
+    left_join(protein_data_IDs %>% select(SampleName, ParticipantCode, type), by = "SampleName") %>%
+    distinct()
+  if (length(prots) == 0) return(tibble(ParticipantCode = character(), score = numeric()))
+  tr <- res %>% filter(type %in% c("ALS", "CTR"))
+  x_tr <- scale(as.matrix(tr[, prots, drop = FALSE]))
+  x_all <- scale(as.matrix(res[, prots, drop = FALSE]),
+                 center = attr(x_tr, "scaled:center"), scale = attr(x_tr, "scaled:scale"))
+  y <- as.numeric(tr$type == "ALS")
+  if (length(prots) < 2) {
+    m <- glm(y ~ x, data = data.frame(y = y, x = x_tr[, 1]), family = binomial)
+    sc <- as.numeric(predict(m, newdata = data.frame(x = x_all[, 1]), type = "link"))
+  } else {
+    set.seed(123)
+    cvm <- glmnet::cv.glmnet(x_tr, y, family = "binomial", alpha = 0)
+    sc <- as.numeric(predict(cvm, x_all, s = "lambda.min", type = "link"))
+  }
+  res %>% mutate(score_nc = sc) %>%
+    filter(type == "PGMC") %>%
+    group_by(ParticipantCode) %>%
+    summarise(score = max(score_nc), .groups = "drop")
+}
+
+score_matrix_nc <- purrr::imap_dfr(model_registry, function(model_result, model_name) {
+  tibble(ParticipantCode = all_pgmc_ids, model = model_name) %>%
+    left_join(score_nocov(model_result), by = "ParticipantCode")
+}) %>%
+  pivot_wider(names_from = model, values_from = score) %>%
+  column_to_rownames("ParticipantCode") %>%
+  as.matrix()
+score_matrix_nc <- score_matrix_nc[rownames(selection_matrix), colnames(selection_matrix), drop = FALSE]
+score_matrix_nc[!is.finite(score_matrix_nc)] <- NA
+selection_matrix_nc <- (score_matrix_nc > 0) * 1
+selection_matrix_nc[is.na(selection_matrix_nc)] <- 0
+
+lim_nc <- quantile(score_matrix_nc, c(0.05, 0.95), na.rm = TRUE)
+lim_nc[1] <- min(lim_nc[1], -1e-6)
+lim_nc[2] <- max(lim_nc[2],  1e-6)
+col_nc <- circlize::colorRamp2(c(lim_nc[1], 0, mean(c(0, lim_nc[2])), lim_nc[2]),
+                               c("#F7F0F5", "#EBD3E3", "#AD5291", "#4A1238"))
+at_nc <- c(lim_nc[1], 0, lim_nc[2])
+tag_nc <- " (proteins only)"
+
+write.csv(data.frame(ParticipantCode = rownames(score_matrix_nc), score_matrix_nc, check.names = FALSE),
+          "plots/venn/PGMC_scores_proteins_only.csv", row.names = FALSE)
+
+ht_all_nc <- make_pgmc_summary_heatmap(c("SERUM", "PLASMA", "CSF"),
+                                       "plots/venn/PGMC_summary_heatmap_all_fluids_proteins_only.pdf",
+                                       width = 17, show_freq = TRUE,
+                                       selection = selection_matrix_nc, title_extra = tag_nc)
+for (fl in c("SERUM", "PLASMA", "CSF")) {
+  make_pgmc_summary_heatmap(fl, paste0("plots/venn/PGMC_summary_heatmap_", fl, "_proteins_only.pdf"),
+                            width = 10, selection = selection_matrix_nc, title_extra = tag_nc)
+}
+
+ht_all_nc_cont <- make_pgmc_summary_heatmap(c("SERUM", "PLASMA", "CSF"),
+                                            "plots/venn/PGMC_summary_heatmap_all_fluids_proteins_only_continuous.pdf",
+                                            width = 17, show_freq = TRUE, continuous = TRUE,
+                                            selection = selection_matrix_nc, scores = score_matrix_nc,
+                                            cont_col = col_nc, cont_at = at_nc, title_extra = tag_nc)
+for (fl in c("SERUM", "PLASMA", "CSF")) {
+  make_pgmc_summary_heatmap(fl, paste0("plots/venn/PGMC_summary_heatmap_", fl, "_proteins_only_continuous.pdf"),
+                            width = 10, continuous = TRUE,
+                            selection = selection_matrix_nc, scores = score_matrix_nc,
+                            cont_col = col_nc, cont_at = at_nc, title_extra = tag_nc)
+}

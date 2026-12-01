@@ -3247,6 +3247,180 @@ save_fig(paste0(out_dir, "ROC_MAXOMOD_comparison_", fluid, ".pdf"), p_roc,
          width = 7.5, height = 9, dpi = 300)
 
 
+################################################################################
+#### same signatures on MAXOMOD with proteins only (no age and sex)
+
+fit_eval <- function(prots, covs_use = character(0)) {
+  x <- scale(as.matrix(train_df[, prots, drop = FALSE]))
+  x_train <- cbind(x, as.matrix(train_df[, covs_use, drop = FALSE]))
+  
+  x_ext <- as.matrix(ext_wide[, c(prots, covs_use), drop = FALSE])
+  x_ext[, prots] <- scale(x_ext[, prots, drop = FALSE],
+                          center = attr(x, "scaled:center"),
+                          scale = attr(x, "scaled:scale"))
+  ok <- complete.cases(x_ext)
+  
+  if (ncol(x_train) < 2) {
+    # glmnet needs at least 2 columns
+    d <- data.frame(y = train_df$status, x = x_train[, 1])
+    mod <- glm(y ~ x, data = d, family = binomial)
+    p_train <- as.numeric(predict(mod, type = "response"))
+    p <- as.numeric(predict(mod, newdata = data.frame(x = x_ext[ok, 1]), type = "response"))
+    cf <- setNames(unname(coef(mod)[2]), colnames(x_train))
+  } else {
+    pen <- ifelse(colnames(x_train) %in% covs_use, 0, 1)
+    cvm <- cv.glmnet(x_train, train_df$status, family = "binomial", alpha = 0,
+                     penalty.factor = pen)
+    p_train <- as.numeric(predict(cvm, x_train, s = "lambda.min", type = "response"))
+    p <- as.numeric(predict(cvm, x_ext[ok, , drop = FALSE], s = "lambda.min", type = "response"))
+    cf <- as.matrix(coef(cvm, s = "lambda.min"))[, 1]
+  }
+  
+  list(p = p, y = ext_wide$status[ok], id = ext_wide$SampleName[ok], p_train = p_train, coefs = cf)
+}
+
+set.seed(123)
+res_nocov <- list()
+for (nm in names(sigs)) {
+  f <- fit_eval(sigs[[nm]])
+  r <- roc(f$y, f$p, levels = c(0, 1), direction = "<", quiet = TRUE)
+  res_nocov[[nm]] <- list(fpr = 1 - r$specificities, tpr = r$sensitivities,
+                          auc = as.numeric(auc(r)), ci = as.numeric(ci.auc(r)), n = length(f$y),
+                          coefs = f$coefs)
+}
+
+auc_table_nocov <- bind_rows(lapply(names(res_nocov), function(nm) {
+  r <- res_nocov[[nm]]
+  data.frame(model = nm,
+             n_proteins = length(sigs[[nm]]),
+             n_maxomod = r$n,
+             auc_full_model = r$auc,
+             full_ci_low = r$ci[1],
+             full_ci_high = r$ci[3])
+}))
+print(auc_table_nocov)
+write.csv(auc_table_nocov, paste0(out_dir, "AUC_MAXOMOD_proteins_only_", fluid, ".csv"), row.names = FALSE)
+
+# weights of the proteins in the models without age and sex
+weights_nocov <- bind_rows(lapply(names(res_nocov), function(nm) {
+  cf <- res_nocov[[nm]]$coefs
+  cf <- cf[names(cf) %in% sigs[[nm]]]
+  data.frame(model = nm, protein = names(cf), weight = unname(cf), row.names = NULL)
+})) %>%
+  group_by(model) %>%
+  arrange(desc(abs(weight)), .by_group = TRUE) %>%
+  ungroup()
+write.csv(weights_nocov, paste0(out_dir, "weights_", fluid, "_proteins_only.csv"), row.names = FALSE)
+
+plot_nc <- weights_nocov
+prot_order_nc <- plot_nc %>% group_by(protein) %>%
+  summarise(m = mean(weight)) %>% arrange(m) %>% pull(protein)
+plot_nc$protein <- factor(plot_nc$protein, levels = prot_order_nc)
+plot_nc$model <- factor(plot_nc$model, levels = names(sigs))
+
+p_weights_nocov <- ggplot(plot_nc, aes(x = weight, y = protein, fill = model)) +
+  geom_col(position = position_dodge(width = 0.8, preserve = "single"), width = 0.75) +
+  geom_vline(xintercept = 0, color = "grey40") +
+  scale_fill_manual(values = mod_cols, name = NULL) +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom", legend.direction = "vertical") +
+  labs(x = "Weight", y = NULL,
+       title = paste0("Protein weights in each model without age and sex, ", fluid))
+print(p_weights_nocov)
+save_fig(paste0(out_dir, "weights_", fluid, "_proteins_only.pdf"), p_weights_nocov,
+         width = 8, height = 0.5 * length(prot_order_nc) + 4)
+
+roc_nocov_df <- bind_rows(lapply(names(res_nocov), function(nm) {
+  d <- data.frame(model = nm, fpr = res_nocov[[nm]]$fpr, tpr = res_nocov[[nm]]$tpr)
+  d[order(d$fpr, d$tpr), ]
+}))
+labs_nocov <- setNames(sprintf("%s (AUC = %.2f, 95%% CI %.2f-%.2f)", auc_table_nocov$model,
+                               auc_table_nocov$auc_full_model, auc_table_nocov$full_ci_low,
+                               auc_table_nocov$full_ci_high),
+                       auc_table_nocov$model)
+roc_nocov_df$model <- factor(roc_nocov_df$model, levels = names(labs_nocov))
+
+p_roc_nocov <- ggplot(roc_nocov_df, aes(x = fpr, y = tpr, color = model)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "darkgrey") +
+  geom_line(linewidth = 1.2) +
+  scale_color_manual(values = mod_cols, labels = labs_nocov, name = NULL) +
+  coord_equal() +
+  roc_theme +
+  labs(x = "1 - Specificity", y = "Sensitivity",
+       title = paste0("External validation on MAXOMOD data with ", fluid, " signatures"),
+       subtitle = "Proteins only, without age and sex")
+
+print(p_roc_nocov)
+save_fig(paste0(out_dir, "ROC_MAXOMOD_comparison_", fluid, "_proteins_only.pdf"), p_roc_nocov,
+         width = 7.5, height = 9, dpi = 300)
+
+
+################################################################################
+#### accuracy and AUC on MAXOMOD with the top-K proteins of each signature
+# signatures with a single protein are skipped (nothing to build up)
+# proteins ordered by the size of their weight in the model fitted on all discovery samples,
+# the model with the top-K proteins is refitted on the discovery data and tested on MAXOMOD
+# accuracy: cut-off chosen on the discovery data (Youden), then applied to MAXOMOD
+topk_perf <- function(covs_use) {
+  set.seed(123)
+  bind_rows(lapply(names(sigs)[lengths(sigs) > 1], function(nm) {
+    prots <- sigs[[nm]]
+    w <- res[[nm]]$coefs_full
+    w <- w[names(w) %in% prots]
+    ord <- names(sort(abs(w), decreasing = TRUE))
+    
+    bind_rows(lapply(seq_along(ord), function(k) {
+      f <- fit_eval(ord[1:k], covs_use)
+      r_ext <- roc(f$y, f$p, levels = c(0, 1), direction = "<", quiet = TRUE)
+      r_tr <- roc(train_df$status, f$p_train, levels = c(0, 1), direction = "<", quiet = TRUE)
+      cutoff <- coords(r_tr, "best", best.method = "youden", ret = "threshold")$threshold[1]
+      data.frame(signature = nm, k = k, protein_added = ord[k],
+                 auc = as.numeric(auc(r_ext)),
+                 accuracy = mean((f$p > cutoff) == f$y),
+                 n_maxomod = length(f$y))
+    }))
+  }))
+}
+
+topk_with <- topk_perf(covs)
+topk_nocov <- topk_perf(character(0))
+write.csv(topk_with, paste0(out_dir, "TopK_performance_MAXOMOD_", fluid, ".csv"), row.names = FALSE)
+write.csv(topk_nocov, paste0(out_dir, "TopK_performance_MAXOMOD_", fluid, "_proteins_only.csv"), row.names = FALSE)
+
+plot_topk <- function(d, subtitle) {
+  d_long <- d %>%
+    pivot_longer(c(accuracy, auc), names_to = "metric", values_to = "value") %>%
+    mutate(metric = recode(metric, accuracy = "Accuracy", auc = "AUC"),
+           signature = factor(signature, levels = names(sigs)[lengths(sigs) > 1]))
+  y_min <- floor(min(d_long$value, na.rm = TRUE) * 20) / 20
+  
+  ggplot(d_long, aes(x = k, y = value, color = metric)) +
+    geom_line(linewidth = 0.8) +
+    geom_point(size = 2) +
+    facet_wrap(~ signature, ncol = 2, scales = "free_x") +
+    scale_color_manual(values = c("Accuracy" = "blue", "AUC" = "darkgreen"), name = NULL) +
+    scale_x_continuous(breaks = function(x) seq(1, floor(x[2]), by = 1)) +
+    coord_cartesian(ylim = c(y_min, 1)) +
+    theme_bw(base_size = 12) +
+    theme(legend.position = "bottom", strip.text = element_text(face = "bold")) +
+    labs(x = "Number of top-K proteins", y = "Performance",
+         title = paste0("Performance for top-K proteins on MAXOMOD (", fluid, ")"),
+         subtitle = subtitle)
+}
+
+topk_h <- 3.2 * ceiling(sum(lengths(sigs) > 1) / 2) + 1
+
+p_topk <- plot_topk(topk_with, paste0("With age and sex"))
+print(p_topk)
+save_fig(paste0(out_dir, "TopK_performance_MAXOMOD_", fluid, ".pdf"), p_topk, width = 10, height = topk_h)
+
+p_topk_nocov <- plot_topk(topk_nocov, paste0("Proteins only"))
+print(p_topk_nocov)
+save_fig(paste0(out_dir, "TopK_performance_MAXOMOD_", fluid, "_proteins_only.pdf"), p_topk_nocov,
+         width = 10, height = topk_h)
+
+
 # PGMC risk score in plasma with other signatures
 sig_dir <- "plots/CNS_IMMUNE_panels/ML/Signatures/"
 dir.create(sig_dir, recursive = TRUE, showWarnings = FALSE)
@@ -3387,34 +3561,6 @@ for (nm in names(sig_runs)) {
           "\n  close with age and sex but not age-adjusted: ", paste(sort(setdiff(full_ids, age_ids)), collapse = ", "))
 }
 
-# # plot to check: protein-only score against age, controls as reference
-# ctr_all <- all_scores %>% filter(type == "CTR")
-# p_age <- ggplot() +
-#   geom_rect(data = ctr_fits, aes(xmin = max_ctr_age, xmax = Inf, ymin = -Inf, ymax = Inf),
-#             fill = "grey93", inherit.aes = FALSE) +
-#   geom_point(data = ctr_all, aes(x = age, y = risk_score_protein), color = "#6F8EB2", alpha = 0.6) +
-#   geom_abline(data = ctr_fits, aes(intercept = intercept, slope = slope), color = "#6F8EB2") +
-#   geom_abline(data = ctr_fits, aes(intercept = intercept + z_cut * sd_resid, slope = slope),
-#               color = "#6F8EB2", linetype = "dashed") +
-#   geom_point(data = pgmc_scores, aes(x = age, y = risk_score_protein, fill = at_risk_age),
-#              shape = 21, color = "#ad5291", size = 2.5) +
-#   geom_point(data = pgmc_scores %>% filter(ParticipantCode %in% converted_ids),
-#              aes(x = age, y = risk_score_protein), shape = 8, size = 3.5) +
-#   ggrepel::geom_text_repel(data = pgmc_scores %>% filter(ParticipantCode %in% converted_ids),
-#                            aes(x = age, y = risk_score_protein, label = ParticipantCode),
-#                            size = 3, max.overlaps = Inf) +
-#   scale_fill_manual(values = c(`TRUE` = "#ad5291", `FALSE` = "white"),
-#                     name = paste0("PGMC above controls\n(> ", z_cut, " SD, same age)")) +
-#   facet_wrap(~signature, scales = "free_y", ncol = 3) +
-#   theme_classic(base_size = 12) +
-#   theme(strip.background = element_blank(), strip.text = element_text(face = "bold")) +
-#   labs(x = "Age", y = "Protein-only risk score",
-#        title = "PGMC against the control trend with age (plasma)",
-#        subtitle = "Blue = premodiALS controls with their linear trend and the cut-off (dashed); star = converter; grey area = older than any control")
-# print(p_age)
-# ggsave(paste0(sig_dir, "PGMC_score_vs_age_PLASMA.pdf"), p_age, width = 14, height = 8)
-
-# agreement between NEFL only and Kim et al. (per sample, full score)
 both <- pgmc_scores %>%
   filter(signature %in% c("NEFL only", "Kim et al. (10 proteins)")) %>%
   select(SampleName, ParticipantCode, signature, risk_score, at_risk) %>%
@@ -3536,6 +3682,135 @@ ht_risk_cont <- Heatmap(
 with_fig(paste0(sig_dir, "PGMC_closeness_heatmap_PLASMA_continuous.pdf"), width = 10,
          height = max(5, 0.17 * nrow(score_ord) + 2.5), expr = {
            draw(ht_risk_cont)
+         })
+
+# same heatmaps with the signatures refitted without age and sex
+score_nocov <- function(nm) {
+  res <- sig_runs[[nm]]$results %>%
+    left_join(protein_data_IDs %>% select(SampleName, ParticipantCode, type), by = "SampleName") %>%
+    distinct()
+  prots <- signatures[[nm]]
+  tr <- res %>% filter(type %in% c("ALS", "CTR"))
+  x_tr <- scale(as.matrix(tr[, prots, drop = FALSE]))
+  x_all <- scale(as.matrix(res[, prots, drop = FALSE]),
+                 center = attr(x_tr, "scaled:center"), scale = attr(x_tr, "scaled:scale"))
+  y <- as.numeric(tr$type == "ALS")
+  if (length(prots) < 2) {
+    m <- glm(y ~ x, data = data.frame(y = y, x = x_tr[, 1]), family = binomial)
+    sc <- as.numeric(predict(m, newdata = data.frame(x = x_all[, 1]), type = "link"))
+  } else {
+    set.seed(123)
+    cvm <- cv.glmnet(x_tr, y, family = "binomial", alpha = 0)
+    sc <- as.numeric(predict(cvm, x_all, s = "lambda.min", type = "link"))
+  }
+  res %>% transmute(SampleName, ParticipantCode, type, signature = nm, risk_score = sc)
+}
+scores_nocov <- bind_rows(lapply(names(sig_runs), score_nocov))
+
+by_participant_nocov <- scores_nocov %>%
+  filter(type == "PGMC") %>%
+  group_by(ParticipantCode, signature) %>%
+  summarise(n_samples = n(), n_at_risk = sum(risk_score > 0), max_score = max(risk_score), .groups = "drop")
+write.csv(by_participant_nocov, paste0(sig_dir, "PGMC_risk_by_participant_PLASMA_proteins_only.csv"), row.names = FALSE)
+
+print(as.data.frame(by_participant_nocov %>%
+                      mutate(converter = ParticipantCode %in% converted_ids) %>%
+                      group_by(signature) %>%
+                      summarise(converters_at_risk = sum(converter & n_at_risk > 0),
+                                non_converters_at_risk = sum(!converter & n_at_risk > 0),
+                                n_converters = sum(converter), n_non_converters = sum(!converter))))
+
+st_nc <- by_participant_nocov %>%
+  mutate(status = ifelse(n_at_risk == 0, 0, ifelse(n_at_risk == n_samples, 2, 1))) %>%
+  select(ParticipantCode, signature, status) %>%
+  pivot_wider(names_from = signature, values_from = status)
+sc_nc <- by_participant_nocov %>%
+  select(ParticipantCode, signature, max_score) %>%
+  pivot_wider(names_from = signature, values_from = max_score)
+
+status_nc <- as.matrix(st_nc[, names(sig_runs)])
+score_nc <- as.matrix(sc_nc[match(st_nc$ParticipantCode, sc_nc$ParticipantCode), names(sig_runs)])
+rownames(status_nc) <- rownames(score_nc) <- st_nc$ParticipantCode
+
+n_full_nc <- rowSums(status_nc > 0, na.rm = TRUE)
+ord_nc <- order(-n_full_nc, -rowMeans(score_nc, na.rm = TRUE))
+print(table(`models with score > 0` = n_full_nc))
+
+status_nc <- status_nc[ord_nc, ]
+score_nc <- score_nc[ord_nc, ]
+status_nc_chr <- matrix(as.character(status_nc), nrow = nrow(status_nc), dimnames = dimnames(status_nc))
+title_nc <- "PGMC estimated proximity to phenoconversion in plasma (proteins only, no age and sex)"
+
+ht_risk_nc <- Heatmap(
+  status_nc_chr,
+  name = "Estimated proximity\nto phenoconversion\n(score > 0)",
+  col = risk_col,
+  na_col = "white",
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  row_names_gp = gpar(fontsize = 8,
+                      fontface = ifelse(rownames(status_nc_chr) %in% converted_ids, "bold", "plain")),
+  row_labels = pub_id(rownames(status_nc_chr)),
+  column_names_gp = gpar(fontsize = 8),
+  column_names_rot = 45,
+  rect_gp = gpar(col = "white", lwd = 1),
+  left_annotation = rowAnnotation(
+    Converter = ifelse(rownames(status_nc_chr) %in% converted_ids, "Yes", "No"),
+    col = list(Converter = c(Yes = "black", No = "white")),
+    annotation_name_gp = gpar(fontsize = 9, fontface = "bold"),
+    simple_anno_size = unit(0.35, "cm")),
+  right_annotation = rowAnnotation(
+    `Models with score > 0` = as.character(n_full_nc[ord_nc]),
+    col = list(`Models with score > 0` = models_col),
+    annotation_name_gp = gpar(fontsize = 9, fontface = "bold"),
+    simple_anno_size = unit(0.35, "cm")),
+  heatmap_legend_param = list(at = c("0", "1", "2"),
+                              labels = c("Score <= 0", "Score > 0 in some samples", "Score > 0 in all samples")),
+  layer_fun = function(j, i, x, y, w, h, fill) {
+    v <- pindex(score_nc, i, j)
+    grid.text(ifelse(is.na(v), "", sprintf("%.1f", v)), x, y, gp = gpar(fontsize = 6))
+  },
+  column_title = title_nc,
+  column_title_gp = gpar(fontsize = 11, fontface = "bold")
+)
+with_fig(paste0(sig_dir, "PGMC_closeness_heatmap_PLASMA_proteins_only.pdf"), width = 10,
+         height = max(5, 0.17 * nrow(status_nc_chr) + 2.5), expr = {
+           draw(ht_risk_nc)
+         })
+
+# continuous version, own colour scale (the scores of this model are on another scale)
+lim_nc <- quantile(score_nc, c(0.05, 0.95), na.rm = TRUE)
+lim_nc[1] <- min(lim_nc[1], -1e-6)
+lim_nc[2] <- max(lim_nc[2],  1e-6)
+col_nc <- circlize::colorRamp2(c(lim_nc[1], 0, mean(c(0, lim_nc[2])), lim_nc[2]),
+                               c("#F7F0F5", "#EBD3E3", "#AD5291", "#4A1238"))
+at_nc <- c(lim_nc[1], 0, lim_nc[2])
+
+ht_risk_nc_cont <- Heatmap(
+  score_nc,
+  name = "Estimated proximity\nto phenoconversion",
+  col = col_nc,
+  na_col = "white",
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  row_names_gp = gpar(fontsize = 8,
+                      fontface = ifelse(rownames(score_nc) %in% converted_ids, "bold", "plain")),
+  row_labels = pub_id(rownames(score_nc)),
+  column_names_gp = gpar(fontsize = 8),
+  column_names_rot = 45,
+  rect_gp = gpar(col = "white", lwd = 1),
+  left_annotation = rowAnnotation(
+    Converter = ifelse(rownames(score_nc) %in% converted_ids, "Yes", "No"),
+    col = list(Converter = c(Yes = "black", No = "white")),
+    annotation_name_gp = gpar(fontsize = 9, fontface = "bold"),
+    simple_anno_size = unit(0.35, "cm")),
+  heatmap_legend_param = list(at = at_nc, labels = sprintf("%.1f", at_nc)),
+  column_title = title_nc,
+  column_title_gp = gpar(fontsize = 11, fontface = "bold")
+)
+with_fig(paste0(sig_dir, "PGMC_closeness_heatmap_PLASMA_proteins_only_continuous.pdf"), width = 10,
+         height = max(5, 0.17 * nrow(score_nc) + 2.5), expr = {
+           draw(ht_risk_nc_cont)
          })
 
 # PCA ofall samples with plasma and the proteins of each signature
@@ -3746,3 +4021,4 @@ p_scatter_age <- scatter_base(sc_df, "NEFL (NPQ)", "pTau-181 (NPQ)", "NEFL vs pT
   theme(legend.position = "right")
 print(p_scatter_age)
 save_fig(paste0(sig_dir, "NEFL_vs_pTau181_PLASMA_by_age.pdf"), p_scatter_age, width = 8.5, height = 7.4)
+

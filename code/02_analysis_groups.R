@@ -318,9 +318,11 @@ run_stats_for_fluid = function(df, fluid, value_col = "NPQ",
     cov_data <- meta[, covariates, drop = FALSE]
     
     # Note: removeBatchEffect needs factors/design matrices for categorical covs
-    adjusted_exp <- removeBatchEffect(exp_matrix, 
-                                      design = model.matrix(~0 + type, data = meta),
-                                      covariates = as.matrix(meta[, sapply(meta, is.numeric), drop=FALSE]))
+    sex_f <- factor(meta$sex); center_f <- factor(meta$center)
+    adjusted_exp <- removeBatchEffect(exp_matrix,
+                                      batch = sex_f, batch2 = center_f,
+                                      covariates = meta$age,
+                                      design = model.matrix(~0 + type, data = meta))
     
     # Map adjusted values back to long format for your plotting functions
     adj_long <- as.data.frame(adjusted_exp) %>%
